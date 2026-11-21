@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="300" viewBox="0 0 640 300">
+  <!-- Goal: one instruction to decompose -->
+  <rect x="32" y="110" width="104" height="80" rx="12" fill="#1b2a4a" stroke="#60a5fa" stroke-width="2"/>
+  <rect x="48" y="130" width="56" height="6" rx="3" fill="#60a5fa"/>
+  <rect x="48" y="145" width="72" height="6" rx="3" fill="#60a5fa"/>
+  <rect x="48" y="160" width="40" height="6" rx="3" fill="#3b82f6"/>
+
+  <!-- Fan out to three parallel workers -->
+  <path d="M136 150 C 168 150 192 77 225 77" fill="none" stroke="#3b82f6" stroke-width="2" stroke-linecap="round"/>
+  <path d="M136 150 H 225" fill="none" stroke="#3b82f6" stroke-width="2" stroke-linecap="round"/>
+  <path d="M136 150 C 168 150 192 223 225 223" fill="none" stroke="#3b82f6" stroke-width="2" stroke-linecap="round"/>
+
+  <!-- Worker card 1 -->
+  <rect x="225" y="45" width="128" height="64" rx="10" fill="#3b82f6" fill-opacity="0.12" stroke="#60a5fa" stroke-width="2"/>
+  <rect x="241" y="59" width="48" height="6" rx="3" fill="#60a5fa"/>
+  <rect x="241" y="73" width="32" height="6" rx="3" fill="#60a5fa" fill-opacity="0.7"/>
+  <g transform="translate(327 77)">
+    <circle r="13" fill="none" stroke="#f59e0b" stroke-width="1.5"/>
+    <circle r="10" fill="#22c55e"/>
+    <path d="M-4.5 0.5 L-1 4 L5 -4.5" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Worker card 2 -->
+  <rect x="225" y="118" width="128" height="64" rx="10" fill="#3b82f6" fill-opacity="0.12" stroke="#60a5fa" stroke-width="2"/>
+  <rect x="241" y="132" width="48" height="6" rx="3" fill="#60a5fa"/>
+  <rect x="241" y="146" width="32" height="6" rx="3" fill="#60a5fa" fill-opacity="0.7"/>
+  <g transform="translate(327 150)">
+    <circle r="13" fill="none" stroke="#f59e0b" stroke-width="1.5"/>
+    <circle r="10" fill="#22c55e"/>
+    <path d="M-4.5 0.5 L-1 4 L5 -4.5" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Worker card 3 -->
+  <rect x="225" y="191" width="128" height="64" rx="10" fill="#3b82f6" fill-opacity="0.12" stroke="#60a5fa" stroke-width="2"/>
+  <rect x="241" y="205" width="48" height="6" rx="3" fill="#60a5fa"/>
+  <rect x="241" y="219" width="32" height="6" rx="3" fill="#60a5fa" fill-opacity="0.7"/>
+  <g transform="translate(327 223)">
+    <circle r="13" fill="none" stroke="#f59e0b" stroke-width="1.5"/>
+    <circle r="10" fill="#22c55e"/>
+    <path d="M-4.5 0.5 L-1 4 L5 -4.5" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Verified results converge into one deliverable -->
+  <path d="M353 77 C 392 77 438 150 485 150" fill="none" stroke="#22c55e" stroke-width="2.2" stroke-linecap="round"/>
+  <path d="M353 150 H 485" fill="none" stroke="#22c55e" stroke-width="2.2" stroke-linecap="round"/>
+  <path d="M353 223 C 392 223 438 150 485 150" fill="none" stroke="#22c55e" stroke-width="2.2" stroke-linecap="round"/>
+
+  <!-- Merged final deliverable -->
+  <rect x="485" y="110" width="123" height="80" rx="12" fill="#22c55e" fill-opacity="0.16" stroke="#22c55e" stroke-width="2.5"/>
+  <rect x="501" y="129" width="64" height="6" rx="3" fill="#22c55e"/>
+  <rect x="501" y="144" width="80" height="6" rx="3" fill="#60a5fa"/>
+  <rect x="501" y="159" width="48" height="6" rx="3" fill="#60a5fa" fill-opacity="0.75"/>
+</svg>

@@ -1,0 +1,4 @@
+- insert:
+  - id: dsh-split-solve
+    name: '@local/dsh-split-solve'
+    config: {}

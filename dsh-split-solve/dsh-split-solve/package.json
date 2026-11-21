@@ -1,0 +1,25 @@
+{
+  "name": "@local/dsh-split-solve",
+  "version": "1.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Split one complex instruction into parallel sub-conversations: decompose, fan out to worker agents, verify each result with a reviewer agent, retry failures, then integrate everything into one final deliverable.",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

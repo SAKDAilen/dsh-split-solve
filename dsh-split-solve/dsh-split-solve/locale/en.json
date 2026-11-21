@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Split solve",
+    "description": "Splits one complex instruction into parallel sub-conversations and solves it end to end with independent verification. The calling model decomposes the goal into 2–8 self-contained tasks; worker agents run them in parallel, each confined to its own task-id-work subfolder; an independent reviewer checks every deliverable against its acceptance criteria and sends failures back with feedback for up to maxRounds retries; an integrator then merges the verified results into one final deliverable. Use it when an instruction has two or more largely independent parts, such as research, implementation, tests, and documentation; do not use it for tightly sequential or trivial work. It requires an available subagent provider (spawn by default) and follows your subagent depth and concurrency settings. All workers share one workspace, so tasks must be independent and must not share scratch folders; strongly dependent tasks degrade the result, and splitting itself costs extra tokens and time.",
+    "detail": "docs/DETAIL.md"
+  }
+}

@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" role="img" aria-label="Split solve">
+  <g fill="none" stroke="#94a3b8" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M18 9V13"/>
+    <path d="M6 13H30"/>
+    <path d="M6 13V16.5"/>
+    <path d="M18 13V16.5"/>
+    <path d="M30 13V16.5"/>
+    <path d="M6 24.5V26.5"/>
+    <path d="M18 24.5V26.5"/>
+    <path d="M30 24.5V26.5"/>
+    <path d="M6 26.5H30"/>
+    <path d="M18 26.5V27.5"/>
+  </g>
+  <rect x="12" y="1" width="12" height="8" rx="2.5" fill="#3b82f6"/>
+  <rect x="2" y="16.5" width="8" height="8" rx="2" fill="#60a5fa"/>
+  <rect x="14" y="16.5" width="8" height="8" rx="2" fill="#60a5fa"/>
+  <rect x="26" y="16.5" width="8" height="8" rx="2" fill="#60a5fa"/>
+  <circle cx="6" cy="20.5" r="1.7" fill="#22c55e"/>
+  <circle cx="18" cy="20.5" r="1.7" fill="#22c55e"/>
+  <circle cx="30" cy="20.5" r="1.7" fill="#22c55e"/>
+  <rect x="12" y="27.5" width="12" height="8" rx="2.5" fill="#1d4ed8"/>
+  <path d="M15 31.6l2 2 4-4" fill="none" stroke="#f59e0b" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
