@@ -1,8 +1,9 @@
 // @local/dsh-split-solve
 // Split one complex instruction into parallel sub-conversations:
-//   decompose (lead model) -> fan out to worker agents (parallel)
-//   -> verify each result against its acceptance criteria (reviewer agent)
-//   -> retry failures with reviewer feedback -> integrate into one final deliverable.
+//   decompose (lead model) -> optionally optimize task prompts -> fan out to
+//   worker agents (parallel) -> verify each result against its acceptance
+//   criteria (reviewer agent) -> retry failures with reviewer feedback ->
+//   integrate into one final deliverable.
 //
 // Host-only cordis bundle. Registers one model-facing tool: `split_solve`.
 
@@ -16,7 +17,24 @@ const DEFAULTS = {
   finalOutputLimit: 120_000, // chars of the final deliverable kept in the result
   renderWorkerLimit: 900, // chars per worker shown in the rendered reply
   renderFinalLimit: 12_000, // chars of the final deliverable shown in the rendered reply
-  workerAgentPreset: undefined, // optional agent preset name for workers
+  // Agent preset ("mode") defaults. Role-specific values win over agentPreset.
+  agentPreset: undefined,
+  workerAgentPreset: undefined,
+  reviewerAgentPreset: undefined,
+  integratorAgentPreset: undefined,
+  optimizerAgentPreset: undefined,
+  // undefined = every installed, non-broken preset is selectable; [] = disable.
+  allowedAgentPresets: undefined,
+  // Child LLM route defaults. Tool arguments override these.
+  modelSelection: true,
+  allowedModels: undefined,
+  agentOptions: undefined,
+  workerAgentOptions: undefined,
+  reviewerAgentOptions: undefined,
+  integratorAgentOptions: undefined,
+  optimizerAgentOptions: undefined,
+  // Run one optimizer child that rewrites task prompts before workers start.
+  optimizePrompts: true,
 };
 
 function clampInt(value, fallback, min, max) {
@@ -24,10 +42,133 @@ function clampInt(value, fallback, min, max) {
   return Math.min(max, Math.max(min, Math.floor(value)));
 }
 
+function stringOrUndefined(value, label) {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new Error(`split_solve: ${label} must be a non-empty string.`);
+  }
+  return value.trim();
+}
+
+function booleanOrUndefined(value, label) {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'boolean') {
+    throw new Error(`split_solve: ${label} must be a boolean.`);
+  }
+  return value;
+}
+
+// A mode value may be a preset id or one of the built-in GUI labels. The id is
+// always preferred; aliases only apply when no installed preset has that id.
+function canonicalModeAlias(value) {
+  const key = value.toLowerCase().replace(/[\s_]+/g, '');
+  if (key === '标准模式' || key === '标准') return 'standard';
+  if (key === '极简模式' || key === '极简' || key === '简单模式') return 'minimal';
+  if (key === 'ptc模式' || key === 'ptc') return 'ptc';
+  if (key === '创造模式' || key === '创建模式' || key === 'cordis模式') return 'cordis';
+  return value;
+}
+
+function normalizeModeId(value, available) {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new Error('split_solve: a mode must be a non-empty Agent preset id or name.');
+  }
+  const raw = value.trim();
+  if (available.includes(raw)) return raw;
+  return canonicalModeAlias(raw);
+}
+
+function resolveAgentPreset(value, label) {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new Error(`split_solve: config.${label} must be a non-empty string.`);
+  }
+  return canonicalModeAlias(value.trim());
+}
+
+function resolveAgentPresetList(value) {
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value)) {
+    throw new Error('split_solve: config.allowedAgentPresets must be an array of preset ids.');
+  }
+  const seen = new Set();
+  return value.map((entry, index) => {
+    if (typeof entry !== 'string' || !entry.trim()) {
+      throw new Error(`split_solve: config.allowedAgentPresets[${index}] must be a non-empty string.`);
+    }
+    const id = canonicalModeAlias(entry.trim());
+    if (seen.has(id)) {
+      throw new Error(`split_solve: config.allowedAgentPresets contains duplicate preset id "${id}".`);
+    }
+    seen.add(id);
+    return id;
+  });
+}
+
+function resolveRoute(value, label) {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`split_solve: config.${label} must be an object {provider, model, reasoningEffort?}.`);
+  }
+  const provider = stringOrUndefined(value.provider, `config.${label}.provider`);
+  const model = stringOrUndefined(value.model, `config.${label}.model`);
+  const reasoningEffort = stringOrUndefined(
+    value.reasoningEffort !== undefined ? value.reasoningEffort : value.reasoning_effort,
+    `config.${label}.reasoningEffort`
+  );
+  if ((provider === undefined) !== (model === undefined)) {
+    throw new Error(`split_solve: config.${label} must set provider and model together.`);
+  }
+  if (reasoningEffort !== undefined && (provider === undefined || model === undefined)) {
+    throw new Error(`split_solve: config.${label}.reasoningEffort requires both provider and model.`);
+  }
+  if (provider === undefined) return undefined;
+  return { provider, model, reasoningEffort };
+}
+
+function resolveAllowedModels(value) {
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value)) {
+    throw new Error('split_solve: config.allowedModels must be an array of "provider/model" strings or {provider, model} objects.');
+  }
+  return value.map((entry, index) => {
+    if (typeof entry === 'string') {
+      const text = entry.trim();
+      const slash = text.indexOf('/');
+      if (slash <= 0 || slash === text.length - 1) {
+        throw new Error(`split_solve: config.allowedModels[${index}] must look like "provider/model".`);
+      }
+      return { provider: text.slice(0, slash).trim(), model: text.slice(slash + 1).trim() };
+    }
+    if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+      const provider = stringOrUndefined(entry.provider, `config.allowedModels[${index}].provider`);
+      const model = stringOrUndefined(entry.model, `config.allowedModels[${index}].model`);
+      if (!provider || !model) {
+        throw new Error(`split_solve: config.allowedModels[${index}] needs both provider and model.`);
+      }
+      return { provider, model };
+    }
+    throw new Error(`split_solve: config.allowedModels[${index}] must be a string or {provider, model} object.`);
+  });
+}
+
 function resolveConfig(config) {
   const raw = config && typeof config === 'object' ? config : {};
   const provider = typeof raw.provider === 'string' && raw.provider.trim() ? raw.provider.trim() : DEFAULTS.provider;
-  const preset = typeof raw.workerAgentPreset === 'string' && raw.workerAgentPreset.trim() ? raw.workerAgentPreset.trim() : undefined;
+  const agentPreset = resolveAgentPreset(raw.agentPreset, 'agentPreset');
+  const workerAgentPreset = resolveAgentPreset(raw.workerAgentPreset, 'workerAgentPreset');
+  const reviewerAgentPreset = resolveAgentPreset(raw.reviewerAgentPreset, 'reviewerAgentPreset');
+  const integratorAgentPreset = resolveAgentPreset(raw.integratorAgentPreset, 'integratorAgentPreset');
+  const optimizerAgentPreset = resolveAgentPreset(raw.optimizerAgentPreset, 'optimizerAgentPreset');
+  const allowedAgentPresets = resolveAgentPresetList(raw.allowedAgentPresets);
+  if (allowedAgentPresets && allowedAgentPresets.length === 0) {
+    const defaults = [agentPreset, workerAgentPreset, reviewerAgentPreset, integratorAgentPreset, optimizerAgentPreset].filter(Boolean);
+    if (defaults.length) {
+      throw new Error('split_solve: config.allowedAgentPresets is empty, so the configured Agent preset defaults must be unset too.');
+    }
+  }
+  const modelSelection = booleanOrUndefined(raw.modelSelection, 'config.modelSelection') ?? DEFAULTS.modelSelection;
+  const optimizePrompts = booleanOrUndefined(raw.optimizePrompts, 'config.optimizePrompts') ?? DEFAULTS.optimizePrompts;
   return {
     provider,
     maxWorkers: clampInt(raw.maxWorkers, DEFAULTS.maxWorkers, 1, 16),
@@ -38,8 +179,50 @@ function resolveConfig(config) {
     finalOutputLimit: clampInt(raw.finalOutputLimit, DEFAULTS.finalOutputLimit, 1_000, 1_000_000),
     renderWorkerLimit: clampInt(raw.renderWorkerLimit, DEFAULTS.renderWorkerLimit, 100, 8_000),
     renderFinalLimit: clampInt(raw.renderFinalLimit, DEFAULTS.renderFinalLimit, 1_000, 120_000),
-    workerAgentPreset: preset,
+    agentPreset,
+    workerAgentPreset,
+    reviewerAgentPreset,
+    integratorAgentPreset,
+    optimizerAgentPreset,
+    allowedAgentPresets,
+    modelSelection,
+    allowedModels: resolveAllowedModels(raw.allowedModels),
+    agentOptions: resolveRoute(raw.agentOptions, 'agentOptions'),
+    workerAgentOptions: resolveRoute(raw.workerAgentOptions, 'workerAgentOptions'),
+    reviewerAgentOptions: resolveRoute(raw.reviewerAgentOptions, 'reviewerAgentOptions'),
+    integratorAgentOptions: resolveRoute(raw.integratorAgentOptions, 'integratorAgentOptions'),
+    optimizerAgentOptions: resolveRoute(raw.optimizerAgentOptions, 'optimizerAgentOptions'),
+    optimizePrompts,
   };
+}
+
+function firstDefined(...values) {
+  for (const value of values) {
+    if (value !== undefined && value !== null) return value;
+  }
+  return undefined;
+}
+
+// A later route with provider+model becomes authoritative for reasoning effort:
+// omitting effort there means "model default", not "inherit an owner-role effort".
+function mergeRoutes(base, override) {
+  if (!override) return base;
+  if (!base) return override;
+  const merged = { ...base, ...override };
+  if (override.provider && override.model) merged.reasoningEffort = override.reasoningEffort;
+  return merged;
+}
+
+function routeToAgentOptions(route) {
+  if (!route || !route.provider || !route.model) return undefined;
+  const options = { provider: route.provider, model: route.model };
+  if (route.reasoningEffort) options.reasoningEffort = route.reasoningEffort;
+  return options;
+}
+
+function routeLabel(route) {
+  if (!route || !route.provider || !route.model) return undefined;
+  return `${route.provider}/${route.model}${route.reasoningEffort ? ` (${route.reasoningEffort})` : ''}`;
 }
 
 function textOf(output) {
@@ -115,6 +298,105 @@ function resolveDepth(ctx, requested) {
 }
 
 // ---------------------------------------------------------------------------
+// Agent presets ("modes")
+// ---------------------------------------------------------------------------
+
+async function resolveModes(ctx, cfg, args, tasks) {
+  const requested = {
+    worker: firstDefined(args.worker_mode, args.mode),
+    reviewer: firstDefined(args.reviewer_mode, args.mode),
+    integrator: firstDefined(args.integrator_mode, args.mode),
+    optimizer: firstDefined(args.optimizer_mode, args.mode),
+  };
+  const configured = {
+    worker: firstDefined(cfg.workerAgentPreset, cfg.agentPreset),
+    reviewer: firstDefined(cfg.reviewerAgentPreset, cfg.agentPreset),
+    integrator: firstDefined(cfg.integratorAgentPreset, cfg.agentPreset),
+    optimizer: firstDefined(cfg.optimizerAgentPreset, cfg.integratorAgentPreset, cfg.agentPreset),
+  };
+  const anyRequested =
+    Object.values(requested).some((value) => value !== undefined) ||
+    tasks.some((task) => task.mode !== undefined);
+  const anyConfigured = Object.values(configured).some((value) => value !== undefined);
+  if (!anyRequested && !anyConfigured) {
+    return { modes: {}, taskModes: new Map(), available: [] };
+  }
+  if (cfg.allowedAgentPresets !== undefined && cfg.allowedAgentPresets.length === 0) {
+    throw new Error('split_solve: Agent preset (mode) selection is disabled because config.allowedAgentPresets is empty.');
+  }
+  const service = ctx.get('agentPresets');
+  if (!service || typeof service.list !== 'function') {
+    throw new Error(
+      'split_solve: Agent preset (mode) selection needs the `agentPresets` service, which is not available in this DSH composition. Remove the mode arguments/preset config, or enable the agent-presets plugin.'
+    );
+  }
+  let rows;
+  try {
+    rows = await service.list();
+  } catch (error) {
+    throw new Error(`split_solve: could not list Agent presets: ${error && error.message ? error.message : error}`);
+  }
+  const available = (Array.isArray(rows) ? rows : [])
+    .filter((row) => row && typeof row.id === 'string' && !row.broken)
+    .map((row) => row.id);
+  const allowed = cfg.allowedAgentPresets ?? available;
+
+  const resolveOne = (value, label) => {
+    if (value === undefined || value === null) return undefined;
+    const id = normalizeModeId(value, available);
+    if (cfg.allowedAgentPresets !== undefined && !allowed.includes(id)) {
+      throw new Error(
+        `split_solve: ${label} "${id}" is not allowed by config.allowedAgentPresets (${allowed.join(', ') || 'none'}).`
+      );
+    }
+    if (!available.includes(id)) {
+      throw new Error(
+        `split_solve: ${label} "${id}" is not an installed, usable Agent preset. Available: ${available.join(', ') || 'none'} (broken presets are excluded).`
+      );
+    }
+    return id;
+  };
+
+  const modes = {};
+  for (const role of ['worker', 'reviewer', 'integrator', 'optimizer']) {
+    modes[role] = resolveOne(firstDefined(requested[role], configured[role]), `${role}_mode`);
+  }
+  const taskModes = new Map();
+  for (const task of tasks) {
+    if (task.mode === undefined || task.mode === null) continue;
+    taskModes.set(task.id, resolveOne(task.mode, `tasks[${task.id}].mode`));
+  }
+  return { modes, taskModes, available };
+}
+
+function resolveToolRoute(cfg, args) {
+  const hasSelection = args.provider !== undefined || args.model !== undefined || args.reasoning_effort !== undefined;
+  if (!hasSelection) return undefined;
+  if (!cfg.modelSelection) {
+    throw new Error('split_solve: model selection is disabled for this plugin instance (config modelSelection=false).');
+  }
+  const provider = stringOrUndefined(args.provider, '`provider`');
+  const model = stringOrUndefined(args.model, '`model`');
+  const reasoningEffort = stringOrUndefined(args.reasoning_effort, '`reasoning_effort`');
+  if (!provider || !model) {
+    throw new Error('split_solve: `provider` and `model` must be supplied together when selecting a child model.');
+  }
+  return { provider, model, reasoningEffort };
+}
+
+function assertAllowedRoute(cfg, route, label) {
+  if (!route || !route.provider || !route.model || !cfg.allowedModels) return;
+  const ok = cfg.allowedModels.some((allowed) => allowed.provider === route.provider && allowed.model === route.model);
+  if (!ok) {
+    throw new Error(
+      `split_solve: ${label} model route "${route.provider}/${route.model}" is not in config.allowedModels (${cfg.allowedModels
+        .map((allowed) => `${allowed.provider}/${allowed.model}`)
+        .join(', ')}).`
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Prompts
 // ---------------------------------------------------------------------------
 
@@ -122,29 +404,35 @@ function buildWorkerPrompt(args, task, previousIssues) {
   const folder = `${slug(task.id)}-work`;
   const parts = [];
   parts.push(
-    'You are a WORKER agent inside a parallel problem-solving pipeline. Several workers run concurrently on different parts of one overall goal.'
+    'You are a WORKER agent inside a parallel problem-solving pipeline. You own exactly one task; other workers run concurrently on other parts of one overall goal. Nobody will do your work for you.'
   );
   parts.push(`OVERALL GOAL:\n${args.goal}`);
   if (args.context) parts.push(`SHARED CONTEXT (applies to every worker):\n${args.context}`);
   parts.push(`YOUR ASSIGNED TASK (id: ${task.id}):\n${task.prompt}`);
   if (Array.isArray(task.acceptance) && task.acceptance.length) {
     parts.push(
-      'ACCEPTANCE CRITERIA — an independent reviewer will verify your deliverable against exactly these, inspecting the real files:\n' +
+      'ACCEPTANCE CRITERIA — an independent reviewer will verify your deliverable against exactly these, inspecting the real deliverable (files/behavior, or the returned text for answer-only tasks):\n' +
         task.acceptance.map((c, i) => `${i + 1}. ${c}`).join('\n')
     );
   }
   if (Array.isArray(previousIssues) && previousIssues.length) {
     parts.push(
-      'A PREVIOUS ATTEMPT WAS REJECTED BY THE REVIEWER. Your new submission must fix every issue below:\n' +
+      'A PREVIOUS ATTEMPT WAS REJECTED BY THE REVIEWER. Your new submission must fix every issue below and preserve anything that already passed:\n' +
         previousIssues.map((s, i) => `${i + 1}. ${s}`).join('\n')
     );
   }
   parts.push(`WORK RULES:
-- Work independently and autonomously; do not wait for other workers.
-- Use your tools (files, shell, web, etc.) to actually complete the task — do not just describe what you would do.
-- The workspace is shared with other workers: create and edit files only inside the subfolder "${folder}" (relative to the current working directory), and treat everything else as read-only unless the task explicitly says otherwise.
-- Do not modify other tasks' folders and do not leave scratch files outside "${folder}".
-- Finish with a final message that IS the deliverable: full answer text, or the path of every artifact plus a complete description of it, and a short note on what you verified yourself. The integrator sees only this message.`);
+- Work independently and autonomously. Do not wait for other workers or for further instructions.
+- Use your tools (files, shell, web, etc.) to actually complete the task — do not only describe what you would do.
+- Workspace: the workspace is shared with other workers. Create and edit files only inside the subfolder "${folder}" (relative to the current working directory), and treat everything else as read-only unless the task explicitly says otherwise. Do not modify other tasks' folders and do not leave scratch files outside "${folder}".
+- Read existing files before editing them. Keep changes minimal and scoped to the task.
+- Verify your own work with concrete commands/reads where possible (run tests, inspect output, check files exist and have the expected content).
+- Never fabricate results, file paths, command output, or citations. If something cannot be done, say exactly what failed and what remains.
+- If you are blocked, report the concrete blocker and the best partial result instead of silently stopping.`);
+  parts.push(`DELIVERABLE CONTRACT:
+- Your final message is the only thing the reviewer and integrator see; make it a complete, self-contained report.
+- Include: what you produced or changed; every artifact path (relative to the workspace); the important facts/decisions; the commands or checks you actually ran and their results; and any remaining caveats.
+- Before finishing, self-check each acceptance criterion above and state briefly how each one is met by the real deliverable.`);
   return parts.join('\n\n');
 }
 
@@ -152,7 +440,7 @@ function buildReviewerPrompt(args, task, output, stopReason, diagnostic) {
   const folder = `${slug(task.id)}-work`;
   const parts = [];
   parts.push(
-    'You are a REVIEWER agent in a parallel problem-solving pipeline. Verify one worker deliverable against its acceptance criteria and report a verdict. You did not write this deliverable.'
+    'You are a REVIEWER agent in a parallel problem-solving pipeline. Verify one worker deliverable against its acceptance criteria and report a verdict. You did not write this deliverable, and you must not trust the worker\'s claims without checking.'
   );
   parts.push(`OVERALL GOAL:\n${args.goal}`);
   if (args.context) parts.push(`SHARED CONTEXT:\n${args.context}`);
@@ -163,18 +451,18 @@ function buildReviewerPrompt(args, task, output, stopReason, diagnostic) {
   );
   if (stopReason !== 'completed') {
     parts.push(
-      `WORKER END STATE: ${stopReason}${diagnostic ? ` (${diagnostic})` : ''}. A worker that did not finish normally normally means fail.`
+      `WORKER END STATE: ${stopReason}${diagnostic ? ` (${diagnostic})` : ''}. A worker that did not finish normally means fail.`
     );
   }
   parts.push(
-    `WORKER'S SUBMISSION (may be truncated — inspect the actual files in the workspace when in doubt):\n${truncate(output, 40_000) || '(empty submission)'}`
+    `WORKER'S SUBMISSION (may be truncated — verify it against the actual files/artifacts in the workspace, or against the submission text for answer-only tasks; do not simply trust claims):\n${truncate(output, 40_000) || '(empty submission)'}`
   );
   parts.push(`REVIEW RULES:
-- Actually verify: read the files and run commands in the workspace as needed. The worker was told to keep its artifacts in the subfolder "${folder}".
-- Do not fix or edit the deliverable; only inspect it. Do not write files outside a reviewer scratch note.
-- Reply with a single JSON object matching {"verdict": "pass" | "fail", "issues": [string, ...], "summary": string}.
-- verdict "pass" only if every acceptance criterion is demonstrably met by the actual deliverable. If any criterion is unmet, unverifiable, or the worker ended with state other than "completed", the verdict is "fail".
-- "issues" must be concrete, actionable feedback the worker can use to fix the deliverable; it is sent to the worker verbatim on retry.`);
+- Actually verify the deliverable in the form the task requires. For artifact tasks, read the files, inspect the artifacts, and run commands/tests in the workspace as needed; the worker was told to keep its artifacts in the subfolder "${folder}". For answer-only/text tasks (acceptance criteria concern the worker's returned text and no file artifact is required), verify the submission text itself — do not fail merely because no file exists.
+- Do not fix, edit, or extend the deliverable; only inspect it. Do not write files outside a reviewer scratch note.
+- Evaluate each acceptance criterion separately against the real deliverable. Missing required artifacts, unverifiable claims, wrong content, or a worker that ended with state other than "completed" mean the verdict is "fail".
+- "issues" must be concrete, actionable feedback the worker can use on retry: say what is missing/wrong and where, not just that it failed. It is sent to the worker verbatim.
+- Reply with a single JSON object matching {"verdict": "pass" | "fail", "issues": [string, ...], "summary": string}. Do not wrap it in prose or code fences.`);
   return parts.join('\n\n');
 }
 
@@ -188,15 +476,44 @@ function buildIntegratorPrompt(args, entries) {
   parts.push(
     'Below are the deliverables of the parallel worker tasks, tagged with their verification verdict. Merge them into ONE coherent final deliverable that fully answers the overall goal:\n' +
       entries
-        .map((e) => `--- TASK ${e.id} [${e.verdict}] ---\n${truncate(e.output, 40_000) || `(no output; reviewer issues: ${(e.issues ?? []).join('; ') || 'none recorded'})`}`)
+        .map(
+          (e) =>
+            `--- TASK ${e.id} [${e.verdict}${e.summary ? ` — ${e.summary}` : ''}] ---\n${truncate(e.output, 40_000) || `(no output; reviewer issues: ${(e.issues ?? []).join('; ') || 'none recorded'})`}`
+        )
         .join('\n\n')
   );
   parts.push(`INTEGRATION RULES:
 - The final deliverable is what the user reads: it must stand alone, be complete, well structured, and answer the goal end to end.
-- Prefer content from verified (pass) tasks. Where a task failed, say so briefly and do not invent its content.
-- Keep every artifact path and important fact. Resolve contradictions by trusting verified results.
+- Prefer content from verified (pass) tasks. Where a task failed, state that briefly and do not invent its content or claim it was done.
+- Keep every artifact path and important fact. Resolve contradictions by trusting verified results and actual evidence.
 - Write in the same language as the overall goal.
-- Your final message IS the deliverable.`);
+- Your final message IS the deliverable: no preamble, no meta-commentary about the pipeline unless it matters to the result.`);
+  return parts.join('\n\n');
+}
+
+function buildOptimizerPrompt(args, tasks) {
+  const parts = [];
+  parts.push(
+    'You are a PROMPT OPTIMIZER for a parallel problem-solving pipeline. You do NOT solve the tasks. You rewrite each task prompt so an autonomous worker can execute it correctly in one attempt.'
+  );
+  parts.push(`OVERALL GOAL:\n${args.goal}`);
+  if (args.context) parts.push(`SHARED CONTEXT:\n${args.context}`);
+  parts.push(
+    'TASKS TO OPTIMIZE (JSON; acceptance criteria are fixed and must not be changed):\n' +
+      JSON.stringify(
+        tasks.map((task) => ({ id: task.id, prompt: task.prompt, acceptance: task.acceptance })),
+        null,
+        2
+      )
+  );
+  parts.push(`OPTIMIZATION RULES:
+- Preserve the task's scope, intent, language, ids, and every fact, path, constraint, and acceptance criterion already present. Do not add requirements that the goal/context do not support.
+- Make each prompt fully self-contained: the worker never sees the original message or the other tasks.
+- Make the deliverable explicit: what must be produced, where it must live, and how the worker can self-verify it.
+- Remove ambiguity and vague verbs; add only operational detail that is clearly implied by the goal/context.
+- Keep each prompt concise but complete. Do not add meta-instructions about being a worker or about JSON.
+- Return one optimized prompt per task id, even if you only change a little.
+- Reply with a single JSON object matching {"tasks": [{"id": string, "prompt": string}, ...], "summary": string}. No prose or code fences.`);
   return parts.join('\n\n');
 }
 
@@ -215,6 +532,27 @@ const REVIEW_OUTPUT_SCHEMA = {
   required: ['verdict', 'issues', 'summary'],
 };
 
+const OPTIMIZED_PROMPTS_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    tasks: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          id: { type: 'string' },
+          prompt: { type: 'string' },
+        },
+        required: ['id', 'prompt'],
+      },
+    },
+    summary: { type: 'string' },
+  },
+  required: ['tasks'],
+};
+
 function normaliseVerdict(obj) {
   if (!obj || typeof obj !== 'object') return null;
   if (obj.verdict !== 'pass' && obj.verdict !== 'fail') return null;
@@ -225,20 +563,49 @@ function normaliseVerdict(obj) {
   };
 }
 
-function parseVerdict(text) {
-  if (!text) return { verdict: 'fail', issues: [], summary: '' };
+function parseJsonObject(text) {
+  if (typeof text !== 'string' || !text) return null;
   const first = text.indexOf('{');
   const last = text.lastIndexOf('}');
-  if (first !== -1 && last > first) {
-    try {
-      const parsed = normaliseVerdict(JSON.parse(text.slice(first, last + 1)));
-      if (parsed) return parsed;
-    } catch {
-      /* fall through to the regex scan */
-    }
+  if (first === -1 || last <= first) return null;
+  try {
+    return JSON.parse(text.slice(first, last + 1));
+  } catch {
+    return null;
   }
+}
+
+function parseVerdict(text) {
+  if (!text) return { verdict: 'fail', issues: [], summary: '' };
+  const parsed = normaliseVerdict(parseJsonObject(text));
+  if (parsed) return parsed;
   const m = text.match(/"verdict"\s*:\s*"(pass|fail)"/i) ?? text.match(/\bverdict\b[^a-z]{0,10}(pass|fail)\b/i);
   return { verdict: m ? m[1].toLowerCase() : 'fail', issues: [], summary: '' };
+}
+
+function parseOptimizedPrompts(child, tasks) {
+  const candidates = [];
+  if (child && child.structured && typeof child.structured === 'object') candidates.push(child.structured);
+  if (child && typeof child.output === 'string') {
+    const parsed = parseJsonObject(child.output);
+    if (parsed) candidates.push(parsed);
+  }
+  const known = new Set(tasks.map((task) => task.id));
+  for (const candidate of candidates) {
+    if (!candidate || !Array.isArray(candidate.tasks)) continue;
+    const prompts = new Map();
+    for (const item of candidate.tasks) {
+      if (!item || typeof item.id !== 'string' || typeof item.prompt !== 'string') continue;
+      if (!known.has(item.id)) continue;
+      const prompt = item.prompt.trim();
+      if (prompt.length < 40) continue;
+      prompts.set(item.id, prompt);
+    }
+    if (prompts.size) {
+      return { prompts, summary: typeof candidate.summary === 'string' ? candidate.summary : '' };
+    }
+  }
+  return null;
 }
 
 function providerMissingMessage(name) {
@@ -249,6 +616,21 @@ async function startChild(ctx, cfg, exec, controller, ns, opts) {
   const provider = ctx.subagents.getProvider(cfg.provider);
   if (!provider) throw new Error(providerMissingMessage(cfg.provider));
   const caps = provider.capabilities ?? {};
+  if (opts.agentPreset) {
+    if (provider.inheritsParentContext) {
+      throw new Error(
+        `split_solve: provider "${cfg.provider}" inherits the parent conversation, so an explicit child mode ("${opts.agentPreset}") cannot be applied. Use the spawn provider.`
+      );
+    }
+    if (caps.agentPreset === false) {
+      throw new Error(
+        `split_solve: provider "${cfg.provider}" does not support an explicit child Agent preset ("${opts.agentPreset}"). Use the spawn provider or remove the mode.`
+      );
+    }
+  }
+  if (opts.agentOptions && caps.agentOptions === false) {
+    throw new Error(`split_solve: provider "${cfg.provider}" does not support per-child model options. Use the spawn provider or remove the model selection.`);
+  }
   const spec = {
     provider: cfg.provider,
     label: opts.label,
@@ -258,7 +640,8 @@ async function startChild(ctx, cfg, exec, controller, ns, opts) {
     delivery: 'parent',
     signal: controller.signal,
   };
-  if (opts.agentPreset && caps.agentPreset !== false) spec.agentPreset = opts.agentPreset;
+  if (opts.agentPreset) spec.agentPreset = opts.agentPreset;
+  if (opts.agentOptions) spec.agentOptions = opts.agentOptions;
   if (opts.maxDepth !== undefined && caps.depthLimit !== false) spec.maxDepth = opts.maxDepth;
   if (opts.outputSchema && caps.outputSchema !== false) spec.outputSchema = opts.outputSchema;
   const activation = await ctx.subagents.startActivation(spec);
@@ -297,12 +680,32 @@ async function runPool(items, limit, fn) {
 // ---------------------------------------------------------------------------
 
 function buildDefinition(ctx, cfg, ns) {
+  const modeSelectionDisabled = cfg.allowedAgentPresets !== undefined && cfg.allowedAgentPresets.length === 0;
+  const modeEnum = cfg.allowedAgentPresets !== undefined && cfg.allowedAgentPresets.length > 0 ? [...cfg.allowedAgentPresets] : undefined;
+  const modeSchema = (description) => {
+    const schema = { type: 'string', description };
+    if (modeEnum) schema.enum = [...modeEnum];
+    return schema;
+  };
+
   const outputSchema = {
     type: 'object',
     additionalProperties: true,
     properties: {
       status: { type: 'string' },
       goal: { type: 'string' },
+      modes: { type: 'object', additionalProperties: true },
+      routes: { type: 'object', additionalProperties: true },
+      optimization: {
+        type: 'object',
+        additionalProperties: true,
+        properties: {
+          status: { type: 'string' },
+          summary: { type: 'string' },
+          tasks: { type: 'array', items: { type: 'string' } },
+          error: { type: 'string' },
+        },
+      },
       workers: {
         type: 'array',
         items: {
@@ -315,6 +718,8 @@ function buildDefinition(ctx, cfg, ns) {
             stopReason: { type: 'string' },
             issues: { type: 'array', items: { type: 'string' } },
             summary: { type: 'string' },
+            mode: { type: 'string' },
+            model: { type: 'string' },
           },
         },
       },
@@ -337,11 +742,14 @@ function buildDefinition(ctx, cfg, ns) {
     description:
       'Split one complex instruction into N parallel sub-conversations and solve it end to end. ' +
       'You (the caller) decompose the instruction first: pass `tasks`, a list of independent subtasks, each with a self-contained `prompt` and 2-5 concrete checkable `acceptance` criteria. ' +
-      'The tool then fans each task out to a fresh worker agent that runs in parallel, has every result verified by an independent reviewer agent against its acceptance criteria (the reviewer actually inspects files/artifacts), ' +
+      'The tool then fans each task out to a fresh worker agent that runs in parallel, has every result verified by an independent reviewer agent against its acceptance criteria (the reviewer verifies the actual deliverable — files/artifacts or the returned answer text), ' +
       'retries failed tasks with the reviewer feedback (up to maxRounds extra rounds), and finally integrates all verified results into one final deliverable. ' +
       'Use it when the instruction naturally decomposes into 2 or more independent parts (e.g. research + implementation + tests + docs). ' +
       'Decomposition quality bar: 2-8 tasks (hard cap 16); every task fully self-contained (workers never see the original message); no shared scratch paths (each worker is confined to its own "<id>-work" subfolder); everything shared goes into `context`; put the original instruction verbatim into `goal`. ' +
-      'The result reports status "complete" (all verified), "partial" (some verified), or "failed" (none verified), the per-task verdicts/attempts/issues, and the integrated final deliverable.',
+      'Child conversations can run in different DSH Agent presets ("modes"): pass `mode` for all, `worker_mode`/`reviewer_mode`/`integrator_mode`/`optimizer_mode` per role, or `mode` on an individual task. Installed presets usually include standard, minimal, ptc and cordis (creator mode). Use creator mode for a task that must author a DSH plugin. ' +
+      'split_solve never downloads or installs plugins: ask the user for explicit permission first, then install with plugin_manager yourself. ' +
+      'A runtime optimizer rewrites task prompts for self-containment before workers start (disable with `optimize_prompts:false`); acceptance criteria are never changed. ' +
+      'The result reports status "complete" (all verified), "partial" (some verified), or "failed" (none verified), the per-task verdicts/attempts/issues/modes, and the integrated final deliverable.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -378,6 +786,13 @@ function buildDefinition(ctx, cfg, ns) {
                 items: { type: 'string' },
                 description: '2-5 concrete, checkable acceptance criteria the reviewer will verify against the actual deliverables.',
               },
+              ...(modeSelectionDisabled
+                ? {}
+                : {
+                    mode: modeSchema(
+                      'Optional Agent preset override for this task\'s worker. Use cordis (creator mode) for a task that must author a DSH plugin. Defaults to worker_mode/mode.'
+                    ),
+                  }),
             },
           },
         },
@@ -386,6 +801,37 @@ function buildDefinition(ctx, cfg, ns) {
           minimum: 0,
           maximum: 5,
           description: 'Extra retry rounds after a failed review (default 2). Each retry gives the worker the reviewer feedback.',
+        },
+        ...(modeSelectionDisabled
+          ? {}
+          : {
+              mode: modeSchema(
+                'Agent preset ("mode") for every child conversation. Installed presets usually include standard, minimal, ptc and cordis (creator). Omit to inherit the parent preset or use configured role defaults. Use cordis for a task that must author a DSH plugin.'
+              ),
+              worker_mode: modeSchema('Agent preset for worker conversations (overrides `mode`; a task-level `mode` overrides this).'),
+              reviewer_mode: modeSchema('Agent preset for reviewer conversations (overrides `mode`).'),
+              integrator_mode: modeSchema('Agent preset for the integration conversation (overrides `mode`).'),
+              optimizer_mode: modeSchema('Agent preset for the prompt-optimizer conversation (overrides `mode`).'),
+            }),
+        ...(cfg.modelSelection
+          ? {
+              provider: {
+                type: 'string',
+                description: 'LLM provider for every child conversation (for example deepseek-account). Must be supplied together with `model`; omit both to inherit the parent route or configured role defaults.',
+              },
+              model: {
+                type: 'string',
+                description: 'LLM model id for every child conversation. Must be supplied together with `provider`.',
+              },
+              reasoning_effort: {
+                type: 'string',
+                description: 'Reasoning effort for the selected provider/model. Requires both `provider` and `model`; omit to use the model default.',
+              },
+            }
+          : {}),
+        optimize_prompts: {
+          type: 'boolean',
+          description: 'Run one extra optimizer child that rewrites task prompts for self-containment and clarity before workers start. Acceptance criteria are never changed. Defaults to config optimizePrompts (true).',
         },
       },
     },
@@ -396,10 +842,19 @@ function buildDefinition(ctx, cfg, ns) {
         const passed = workers.filter((w) => w.verdict === 'pass').length;
         const lines = [];
         lines.push(`split_solve ${value.status}: ${passed}/${workers.length} task(s) verified.`);
+        const optimization = value.optimization;
+        if (optimization && optimization.status === 'applied') {
+          const count = Array.isArray(optimization.tasks) ? optimization.tasks.length : 0;
+          lines.push(`Prompt optimization: applied to ${count} task(s)${optimization.summary ? ` — ${truncate(optimization.summary, 240)}` : ''}.`);
+        } else if (optimization && optimization.status === 'failed') {
+          lines.push(`Prompt optimization: failed — ${truncate(String(optimization.error ?? 'unknown error'), 240)}.`);
+        }
         for (const w of workers) {
           const firstIssue = Array.isArray(w.issues) && w.issues.length ? truncate(String(w.issues[0]), cfg.renderWorkerLimit / 4) : '';
           const attempts = typeof w.attempts === 'number' ? `, ${w.attempts} attempt(s)` : '';
-          lines.push(`- ${w.id}: ${w.verdict} (end: ${w.stopReason}${attempts})${firstIssue ? ` — ${firstIssue}` : ''}`);
+          const mode = w.mode ? `, mode: ${w.mode}` : '';
+          const model = w.model ? `, model: ${w.model}` : '';
+          lines.push(`- ${w.id}: ${w.verdict} (end: ${w.stopReason}${attempts}${mode}${model})${firstIssue ? ` — ${firstIssue}` : ''}`);
         }
         lines.push('');
         lines.push('## Final deliverable');
@@ -444,10 +899,55 @@ function buildDefinition(ctx, cfg, ns) {
 
       const provider = ctx.subagents.getProvider(cfg.provider);
       if (!provider) throw new Error(providerMissingMessage(cfg.provider));
-      if (cfg.workerAgentPreset && provider.capabilities && provider.capabilities.agentPreset === false) {
-        throw new Error(
-          `split_solve: provider "${cfg.provider}" does not support workerAgentPreset ("${cfg.workerAgentPreset}"); remove that config or use the spawn provider.`
-        );
+
+      const toolRoute = resolveToolRoute(cfg, args);
+      const workerRoute = mergeRoutes(mergeRoutes(cfg.agentOptions, cfg.workerAgentOptions), toolRoute);
+      const reviewerRoute = mergeRoutes(mergeRoutes(cfg.agentOptions, cfg.reviewerAgentOptions), toolRoute);
+      const integratorRoute = mergeRoutes(mergeRoutes(cfg.agentOptions, cfg.integratorAgentOptions), toolRoute);
+      const optimizerRoute = mergeRoutes(
+        mergeRoutes(cfg.agentOptions, cfg.optimizerAgentOptions ?? cfg.integratorAgentOptions),
+        toolRoute
+      );
+      assertAllowedRoute(cfg, workerRoute, 'worker');
+      assertAllowedRoute(cfg, reviewerRoute, 'reviewer');
+      assertAllowedRoute(cfg, integratorRoute, 'integrator');
+      assertAllowedRoute(cfg, optimizerRoute, 'optimizer');
+
+      const { modes, taskModes } = await resolveModes(ctx, cfg, args, taskList);
+      const modesUsed = [...Object.values(modes), ...taskModes.values()].filter(Boolean);
+      if (modesUsed.length) {
+        if (provider.inheritsParentContext) {
+          throw new Error(
+            `split_solve: provider "${cfg.provider}" inherits the parent conversation; explicit child modes cannot be applied. Use the spawn provider.`
+          );
+        }
+        if (provider.capabilities && provider.capabilities.agentPreset === false) {
+          throw new Error(`split_solve: provider "${cfg.provider}" does not support explicit child Agent presets; remove the mode arguments/config.`);
+        }
+      }
+      const routesUsed = [workerRoute, reviewerRoute, integratorRoute, optimizerRoute].filter(routeToAgentOptions);
+      if (routesUsed.length && provider.capabilities && provider.capabilities.agentOptions === false) {
+        throw new Error(`split_solve: provider "${cfg.provider}" does not support per-child model options; remove the model selection/config.`);
+      }
+      if (routesUsed.length) {
+        const llm = ctx.get('llm');
+        if (llm && typeof llm.resolveCallConfig === 'function') {
+          const seen = new Set();
+          for (const route of routesUsed) {
+            const agentOptions = routeToAgentOptions(route);
+            if (!agentOptions) continue;
+            const key = JSON.stringify(agentOptions);
+            if (seen.has(key)) continue;
+            seen.add(key);
+            try {
+              await llm.resolveCallConfig(agentOptions, exec.signal);
+            } catch (error) {
+              throw new Error(
+                `split_solve: child model route "${agentOptions.provider}/${agentOptions.model}" could not be resolved: ${error && error.message ? error.message : error}`
+              );
+            }
+          }
+        }
       }
 
       const maxRounds =
@@ -456,6 +956,7 @@ function buildDefinition(ctx, cfg, ns) {
           : cfg.maxRounds;
       const workerDepth = resolveDepth(ctx, cfg.maxDepth);
       const reviewDepth = resolveDepth(ctx, 1);
+      const optimize = typeof args.optimize_prompts === 'boolean' ? args.optimize_prompts : cfg.optimizePrompts;
 
       const controller = new AbortController();
       const onAbort = () => controller.abort(exec.signal.reason);
@@ -464,20 +965,65 @@ function buildDefinition(ctx, cfg, ns) {
       try {
         if (exec.signal.aborted) throw abortError(exec.signal);
 
-        const startWorker = (task, previousIssues) =>
-          startChild(ctx, cfg, exec, controller, ns, {
+        // Prompt optimization runs once, before the worker pool, and is allowed to fail
+        // without sinking the run: the original prompts remain a valid fallback.
+        let optimization = { status: 'skipped' };
+        let effectiveTasks = taskList;
+        if (optimize) {
+          try {
+            const optimizerChild = await startChild(ctx, cfg, exec, controller, ns, {
+              label: 'split-optimize',
+              nameBase: 'optimize',
+              prompt: buildOptimizerPrompt(args, taskList),
+              agentPreset: modes.optimizer,
+              agentOptions: routeToAgentOptions(optimizerRoute),
+              maxDepth: reviewDepth,
+              outputSchema: OPTIMIZED_PROMPTS_SCHEMA,
+            });
+            const parsed = parseOptimizedPrompts(optimizerChild, taskList);
+            if (parsed) {
+              effectiveTasks = taskList.map((task) =>
+                parsed.prompts.has(task.id) ? { ...task, prompt: parsed.prompts.get(task.id) } : task
+              );
+              optimization = {
+                status: 'applied',
+                summary: parsed.summary,
+                tasks: [...parsed.prompts.keys()],
+              };
+            } else {
+              optimization = {
+                status: 'failed',
+                error: 'optimizer returned no usable task prompts; original prompts were used',
+              };
+            }
+          } catch (error) {
+            if (controller.signal.aborted) throw abortError(controller.signal);
+            optimization = {
+              status: 'failed',
+              error: `${error && error.message ? error.message : error}; original prompts were used`,
+            };
+          }
+        }
+
+        const startWorker = (task, previousIssues) => {
+          const workerMode = taskModes.get(task.id) ?? modes.worker;
+          return startChild(ctx, cfg, exec, controller, ns, {
             label: `split-worker ${task.id}`,
             nameBase: `worker-${slug(task.id)}`,
             prompt: buildWorkerPrompt(args, task, previousIssues),
-            agentPreset: cfg.workerAgentPreset,
+            agentPreset: workerMode,
+            agentOptions: routeToAgentOptions(workerRoute),
             maxDepth: workerDepth,
           });
+        };
 
         const review = async (task, attempt) => {
           const child = await startChild(ctx, cfg, exec, controller, ns, {
             label: `split-review ${task.id}`,
             nameBase: `review-${slug(task.id)}`,
             prompt: buildReviewerPrompt(args, task, attempt.output, attempt.stopReason, attempt.diagnostic),
+            agentPreset: modes.reviewer,
+            agentOptions: routeToAgentOptions(reviewerRoute),
             maxDepth: reviewDepth,
             outputSchema: REVIEW_OUTPUT_SCHEMA,
           });
@@ -488,7 +1034,9 @@ function buildDefinition(ctx, cfg, ns) {
           return parseVerdict(child.output);
         };
 
-        const results = await runPool(taskList, cfg.maxWorkers, async (task) => {
+        const results = await runPool(effectiveTasks, cfg.maxWorkers, async (task) => {
+          const workerMode = taskModes.get(task.id) ?? modes.worker;
+          const model = routeLabel(workerRoute);
           let attempts = 0;
           try {
             let attempt = await startWorker(task, undefined);
@@ -510,6 +1058,8 @@ function buildDefinition(ctx, cfg, ns) {
               issues: verdict.issues ?? [],
               summary: verdict.summary ?? '',
               output: truncate(attempt.output, cfg.workerOutputLimit),
+              mode: workerMode,
+              model,
             };
           } catch (error) {
             if (controller.signal.aborted) throw abortError(controller.signal);
@@ -524,6 +1074,8 @@ function buildDefinition(ctx, cfg, ns) {
               issues: [message],
               summary: '',
               output: '',
+              mode: workerMode,
+              model,
             };
           }
         });
@@ -540,6 +1092,8 @@ function buildDefinition(ctx, cfg, ns) {
               label: 'split-integrate',
               nameBase: 'integrate',
               prompt: buildIntegratorPrompt(args, results),
+              agentPreset: modes.integrator,
+              agentOptions: routeToAgentOptions(integratorRoute),
               maxDepth: reviewDepth,
             });
             final = child.output;
@@ -555,11 +1109,26 @@ function buildDefinition(ctx, cfg, ns) {
 
         const passed = results.filter((r) => r.verdict === 'pass').length;
         const status = passed === results.length ? 'complete' : passed === 0 ? 'failed' : 'partial';
+        const modeSummary = {};
+        for (const [role, value] of Object.entries(modes)) if (value) modeSummary[role] = value;
+        const routeSummary = {};
+        for (const [role, route] of Object.entries({
+          worker: workerRoute,
+          reviewer: reviewerRoute,
+          integrator: integratorRoute,
+          optimizer: optimizerRoute,
+        })) {
+          const label = routeLabel(route);
+          if (label) routeSummary[role] = label;
+        }
         return JSON.parse(
           JSON.stringify(
             jsonSafe({
               status,
               goal: args.goal,
+              modes: modeSummary,
+              routes: routeSummary,
+              optimization,
               workers: results,
               final: truncate(final, cfg.finalOutputLimit),
             })
@@ -575,7 +1144,7 @@ function buildDefinition(ctx, cfg, ns) {
 
 const GUIDANCE = `## split_solve — parallel multi-conversation solver
 You have the tool \`split_solve\`. It splits ONE complex instruction into parallel sub-conversations and solves it end to end with verification.
-Pipeline: decompose -> fan out each task to an independent worker agent (parallel) -> an independent reviewer agent verifies every deliverable against its acceptance criteria (inspecting real files) -> failed tasks retry with reviewer feedback -> one integrator merges the verified results into a single final deliverable.
+Pipeline: decompose -> optionally optimize task prompts -> fan out each task to an independent worker agent (parallel) -> an independent reviewer agent verifies every deliverable against its acceptance criteria (verifying the real deliverable: files/artifacts or answer text) -> failed tasks retry with reviewer feedback -> one integrator merges the verified results into a single final deliverable.
 
 WHEN TO USE
 - The instruction contains 2 or more largely independent parts that can proceed in parallel (e.g. research + implementation + tests + documentation, or several independent files/analyses).
@@ -589,7 +1158,18 @@ HOW TO DECOMPOSE (quality bar)
 - Every task prompt must be fully self-contained: repeat any relevant background inside the prompt; workers never see the original message or other tasks.
 - Every task gets 2-5 concrete, checkable acceptance criteria (what files/behavior/results must exist), because an independent reviewer will verify against exactly those.
 - No shared scratch paths: the pipeline confines each worker to a "<task-id>-work" subfolder; only shared facts go into \`context\`, and the original instruction goes into \`goal\`.
-- Only call split_solve after you have a real plan. The result has status complete/partial/failed, per-task verdicts and issues, and one integrated deliverable — present the deliverable to the user.`;
+- Only call split_solve after you have a real plan. The result has status complete/partial/failed, per-task verdicts and issues, and one integrated deliverable — present the deliverable to the user.
+
+MODES AND MODELS
+- Each child conversation can run in a different DSH Agent preset ("mode"): pass \`mode\` for all children, \`worker_mode\`/\`reviewer_mode\`/\`integrator_mode\`/\`optimizer_mode\` per role, or \`mode\` on an individual task. Installed presets usually include standard, minimal, ptc and cordis (创造模式 / creator).
+- Use \`cordis\` (creator mode) for a task that must author a DSH plugin; that mode gives the child plugin-authoring tools. Child conversations cannot approve installs, so authoring in a child and installing are separate steps.
+- PLUGIN CONSENT: split_solve never downloads or installs plugins. If a task needs a plugin or package downloaded/installed, STOP and ask the user for explicit permission first (use ask_user_question), then do the download/install yourself after approval (plugin_manager for DSH plugins). Do not ask a worker to install anything.
+- You can select the LLM route for children with \`provider\` + \`model\` (+ optional \`reasoning_effort\`); both provider and model are required together, and the route must be resolvable by DSH.
+- A prompt optimizer runs one extra child by default and rewrites each task prompt to be more self-contained and executable before workers start. It never changes acceptance criteria. Disable it with \`optimize_prompts: false\` when speed matters or the prompts are already precise.
+
+PLUGIN-AUTHORING WORKFLOW (creator mode)
+- To build a plugin as one part of a larger job: create a task whose prompt fully specifies the plugin (name, purpose, files, API), give it concrete acceptance criteria (bundle installs, tool registers, behavior passes), and set that task's \`mode\` to \`cordis\`.
+- split_solve returns the plugin path(s). Before installing/downloading anything, ask the user (ask_user_question) for explicit consent, then install with plugin_manager and verify with the live tool/schema.`;
 
 const SECTION_NAME = 'tool:split_solve';
 

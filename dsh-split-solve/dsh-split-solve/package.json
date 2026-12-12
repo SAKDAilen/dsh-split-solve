@@ -1,9 +1,9 @@
 {
   "name": "@local/dsh-split-solve",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
-  "description": "Split one complex instruction into parallel sub-conversations: decompose, fan out to worker agents, verify each result with a reviewer agent, retry failures, then integrate everything into one final deliverable.",
+  "description": "Split one complex instruction into parallel sub-conversations with per-child Agent presets and LLM routes: optionally optimize task prompts, fan out to worker agents, verify each result with a reviewer agent, retry failures, then integrate everything into one final deliverable.",
   "exports": {
     ".": "./index.js",
     "./locale/*.json": "./locale/*.json",
