@@ -2,7 +2,7 @@
 
 把一个复杂指令拆分成多个并行子对话、并带独立核验地端到端求解的 DSH Host 插件。它注册一个模型工具 `split_solve`：调用模型负责拆解，插件负责“提示词优化 → 并行执行 → 独立审查 → 带反馈返修 → 整合交付”。
 
-当前版本：`1.2.0`。
+当前版本：`1.3.0`。
 
 ## 它做什么
 
@@ -10,7 +10,7 @@
 
 与直接使用 subagent 相比，它多了三道质量关卡：**按验收标准独立核验**、**失败自动返修**、**可选的运行时 prompt 优化**。代价是额外的 token 与时间开销（每个任务至少有 worker 与 reviewer 两次子代理调用，开启优化时再多一次）。
 
-1.2.0 起，调用模型还可以为每个角色或单个任务选择 **Agent 预设（模式）**，并为子对话指定 **provider / model / 推理等级**。创造模式（`cordis`）的子任务可以编写 DSH 插件；但 `split_solve` 本身从不下载或安装任何插件/包，下载或安装前必须先向用户取得明确同意。
+1.2.0 起，调用模型还可以为每个角色或单个任务选择 **Agent 预设（模式）**，并为子对话指定 **provider / model / 推理等级**。创造模式（`cordis`）的子任务可以编写 DSH 插件；但 `split_solve` 本身从不下载或安装任何插件/包，下载或安装前必须先向用户取得明确同意。1.3.0 起，每个子任务还可以单独设置 **输出 token 上限**（工具参数或任务级 `max_tokens`），并新增可在 DSH **插件页面**直接编辑的默认值与白名单（可选模式、模型、推理等级、全局 token 上限、父权限预设门槛）。
 
 ## 工具用法
 
@@ -30,6 +30,7 @@
 | `provider` | 否 | 所有子对话的 LLM provider；必须与 `model` 一起提供。 |
 | `model` | 否 | 所有子对话的 LLM model id；必须与 `provider` 一起提供。 |
 | `reasoning_effort` | 否 | 子对话的推理等级；需要同时提供 `provider` 与 `model`。 |
+| `max_tokens` | 否 | 所有子对话的输出 token 上限；任务级 `max_tokens` 或角色配置可覆盖，配置 `maxTokens` 是硬上限。 |
 | `optimize_prompts` | 否 | 是否先运行一次提示词优化代理；未传时使用配置 `optimizePrompts`（默认开启）。 |
 
 `tasks[]` 每项：
@@ -38,6 +39,8 @@
 - `prompt`：完全自包含的任务指令。worker 看不到原始消息，也看不到其他任务，所需背景必须写进 prompt。
 - `acceptance`：至少 1 条（建议 2–5 条）具体、可对照核验的验收标准；审查代理只依据这些标准与实际文件/产物裁决。
 - `mode`：可选，仅覆盖该任务 worker 的 Agent 预设；优先于 `worker_mode` 与 `mode`。
+- `provider` / `model` / `reasoning_effort`：可选，仅覆盖该任务 worker 的 LLM 路线；`provider` 与 `model` 必须成对出现。
+- `max_tokens`：可选，仅覆盖该任务 worker 的输出 token 上限；仍然受配置 `maxTokens` 硬上限约束。
 
 ### 模式（Agent 预设）选择
 
@@ -73,6 +76,19 @@
 4. 未设置则由 DSH 继承父对话路线或使用 provider 默认路线
 
 如果工具参数显式给了 `provider` + `model` 但没给 `reasoning_effort`，子对话使用该模型的默认推理等级，而不是继承角色配置里的 effort。配置 `allowedModels` 可限制允许的路线；未设置时接受任何能被 `llm.resolveCallConfig` 解析的路线。显式路线要求 provider 声明支持 `agentOptions`。
+
+### Token 上限
+
+- 工具参数 `max_tokens` 应用到所有子对话；`tasks[].max_tokens` 只覆盖该任务 worker。
+- 配置里的 `maxTokens` 是全局硬上限，`workerMaxTokens` / `reviewerMaxTokens` / `integratorMaxTokens` / `optimizerMaxTokens` 是各角色默认值；任务级与工具参数只能把上限设得更低，不能突破 `maxTokens`。
+- 留空或 `0` 表示不额外限制，仍受所选模型自身的输出上限约束。
+- token 上限通过子代理启动参数 `agentOptions.maxTokens` 传递，provider 必须声明支持 `agentOptions`；否则整次调用会在启动子对话前报错。
+
+## 插件页面配置
+
+DSH 的 **插件 → split-solve** 页面提供可视化配置，保存后由宿主插件重启并立即生效（正在进行的 `split_solve` 调用不受影响）。页面编辑的是**默认值与白名单**；调用时的 `mode` / `provider` / `model` / `reasoning_effort` / `max_tokens` 仍可逐角色或逐任务覆盖，但白名单与 `maxTokens` 硬上限优先。
+
+页面包含：默认 Agent 模式、允许的模式（含插件扩展的模式）、是否允许调用时选择模型/推理等级、允许的模型、允许的推理等级、全局 token 上限、最大并行 worker 数、默认返修轮数、是否默认启用提示词优化、允许的父权限预设。角色级默认值（`workerAgentPreset` 等）与角色 token 上限目前仍需写在插件配置里。
 
 ## 何时使用
 
@@ -143,9 +159,16 @@
 | `integratorAgentPreset` | 未设置 | integrator 模式默认值，优先于 `agentPreset`。 |
 | `optimizerAgentPreset` | 未设置 | 优化代理模式默认值；未设置时依次回退到 `integratorAgentPreset`、`agentPreset`。 |
 | `allowedAgentPresets` | 未设置 | 可选白名单（数组）。未设置 = 所有已安装且未损坏的 preset 可选；`[]` = 禁用模式参数。 |
+| `allowedEfforts` | 未设置 | 可选推理等级白名单，例如 `[off, low, high, max]`；未设置 = 不额外限制。 |
+| `maxTokens` | 未设置 | 所有子对话的输出 token 硬上限；`0` 或不设置 = 不额外限制。 |
+| `workerMaxTokens` | 未设置 | worker 默认输出 token 上限，不得超过 `maxTokens`。 |
+| `reviewerMaxTokens` | 未设置 | reviewer 默认输出 token 上限，不得超过 `maxTokens`。 |
+| `integratorMaxTokens` | 未设置 | integrator 默认输出 token 上限，不得超过 `maxTokens`。 |
+| `optimizerMaxTokens` | 未设置 | 优化代理默认输出 token 上限；未设置时回退到 `maxTokens`。 |
+| `allowedPermissionPresets` | 未设置 | 可选父权限预设白名单；只允许在这些权限预设下调用 `split_solve`，不是给子对话单独授权。 |
 | `modelSelection` | `true` | 是否在工具 schema 中暴露 `provider`/`model`/`reasoning_effort`；`false` 时仍可使用下面的配置路线。 |
 | `allowedModels` | 未设置 | 可选模型白名单，元素为 `"provider/model"` 或 `{provider, model}`；未设置时接受任何能被 DSH 解析的显式路线。 |
-| `agentOptions` | 未设置 | 所有子对话的默认路线 `{provider, model, reasoningEffort?}`。 |
+| `agentOptions` | 未设置 | 所有子对话的默认路线 `{provider, model, reasoningEffort?, maxTokens?}`。 |
 | `workerAgentOptions` | 未设置 | worker 路线默认值，优先于 `agentOptions`。 |
 | `reviewerAgentOptions` | 未设置 | reviewer 路线默认值，优先于 `agentOptions`。 |
 | `integratorAgentOptions` | 未设置 | integrator 路线默认值，优先于 `agentOptions`。 |
@@ -161,6 +184,8 @@
     config:
       maxWorkers: 4
       maxRounds: 1
+      maxTokens: 60000
+      allowedEfforts: [off, low, high, max]
       agentPreset: standard
       reviewerAgentPreset: minimal
       agentOptions:
@@ -179,10 +204,11 @@
 - `goal`：本次传入的 goal。
 - `modes`：实际使用的角色模式；只包含显式设置了的角色（`worker`/`reviewer`/`integrator`/`optimizer`）。
 - `routes`：实际使用的角色模型路线标签，如 `"deepseek-account/deepseek-flash (max)"`；只包含显式路线。
+- `tokens`：实际应用的各角色 token 上限，如 `{"worker":8000,"reviewer":4000}`；只包含显式设置的角色。
 - `optimization`：`{status, summary?, tasks?, error?}`。
   - `status`：`"applied"` / `"skipped"` / `"failed"`。
   - `tasks`：实际改写成功的任务 id 列表。
-- `workers[]`：每个任务一项 `{ id, verdict, attempts, stopReason, issues, summary, mode, model, output }`（异常任务还会带 `diagnostic`）。
+- `workers[]`：每个任务一项 `{ id, verdict, attempts, stopReason, issues, summary, mode, model, maxTokens, output }`（异常任务还会带 `diagnostic`）。
   - `verdict`：`"pass"` 或 `"fail"`。
   - `attempts`：实际“执行 + 审查”的次数（含首次执行与每次返修）。worker 启动即失败时为 0。
   - `stopReason`：最后一次执行的子代理结束状态；执行异常时为 `"error"`。
@@ -190,6 +216,7 @@
   - `summary`：审查摘要。
   - `mode`：该任务 worker 实际使用的模式（未显式设置时省略）。
   - `model`：该任务 worker 实际使用的模型路线标签（未显式设置时省略）。
+  - `maxTokens`：该任务 worker 实际使用的输出 token 上限（未设置时省略）。
   - `output`：最后一次执行的工作输出，按 `workerOutputLimit` 截断。
 - `final`：整合后的最终交付物；按 `finalOutputLimit` 截断。
 
@@ -197,8 +224,9 @@
 
 1. 首行：`split_solve <status>: <passed>/<total> task(s) verified.`
 2. 若优化生效，追加一行 `Prompt optimization: applied to N task(s) — <summary>.`；失败时追加 `Prompt optimization: failed — <error>.`
-3. 每个 worker 一行：`- <id>: <verdict> (end: <stopReason>, <attempts> attempt(s), mode: <mode>, model: <model>) — <第一条 issue>`（未设置的字段按情况省略，issue 按 `renderWorkerLimit / 4` 截断）。
-4. 空行后是 `## Final deliverable`，以及按 `renderFinalLimit` 截断的 `final`；没有交付物时显示 `(none — every task failed verification; see the per-task issues above)`。
+3. 若有 token 上限，追加一行 `Token limits: worker 8000, reviewer 4000.`。
+4. 每个 worker 一行：`- <id>: <verdict> (end: <stopReason>, <attempts> attempt(s), mode: <mode>, model: <model>, max <n> tok) — <第一条 issue>`（未设置的字段按情况省略，issue 按 `renderWorkerLimit / 4` 截断）。
+5. 空行后是 `## Final deliverable`，以及按 `renderFinalLimit` 截断的 `final`；没有交付物时显示 `(none — every task failed verification; see the per-task issues above)`。
 
 ## 已知限制
 
@@ -213,10 +241,13 @@
 - 单任务调用时 `final` 直接取该 worker 输出，因此受 `workerOutputLimit`（而不是 `finalOutputLimit`）约束。
 - 最终交付物与各 worker 输出都可能被相应上限截断，超长内容需以工作区文件为准。
 - `split_solve` 不会下载/安装插件；创造模式任务只负责编写源码，安装与启用由 lead 在用户同意后执行。
+- 子对话能用哪些插件/工具由所选 Agent 预设决定；权限与沙箱继承主对话，DSH 子代理接口不支持给单个子对话单独放宽权限（子对话的审批始终为 `never`）。`allowedPermissionPresets` 只限制“在哪些父权限预设下可以调用 split_solve”。
+- token 上限依赖 provider 的 `agentOptions` 能力；子对话仍受所选模型自身的输出上限与上下文窗口约束。
 
 ## 目录
 
-- `index.js` — 插件主体（`split_solve` 工具定义、流水线、系统提示词注入）。
+- `index.js` — 插件主体（`split_solve` 工具定义、流水线、系统提示词注入、Config 架构）。
+- `client.js` — 插件页面的可视化配置面板（模式/模型/推理等级白名单、token 上限、权限门槛）。
 - `cordis.patch.yml` — 插件行注入清单。
 - `locale/en.json`、`locale/zh.json` — 标题、描述与详情文档路径。
 - `docs/DETAIL.md`、`docs/DETAIL.zh.md` — 详情页的两份单图文档。
