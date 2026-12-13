@@ -1,17 +1,19 @@
 {
   "name": "@local/dsh-split-solve",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "private": true,
   "type": "module",
-  "description": "Split one complex instruction into parallel sub-conversations with per-child Agent presets and LLM routes: optionally optimize task prompts, fan out to worker agents, verify each result with a reviewer agent, retry failures, then integrate everything into one final deliverable.",
+  "description": "Split one complex instruction into parallel sub-conversations with per-child Agent presets, models, reasoning efforts and optional token caps; configure allowed modes/models/efforts and a permission gate on the plugin page.",
   "exports": {
     ".": "./index.js",
+    "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg",
     "./package.json": "./package.json"
   },
   "files": [
     "index.js",
+    "client.js",
     "cordis.patch.yml",
     "locale/*.json",
     "docs",
@@ -20,6 +22,14 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
     }
   }
 }

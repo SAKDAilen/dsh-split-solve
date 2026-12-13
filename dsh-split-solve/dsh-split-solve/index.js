@@ -5,7 +5,41 @@
 //   criteria (reviewer agent) -> retry failures with reviewer feedback ->
 //   integrate into one final deliverable.
 //
-// Host-only cordis bundle. Registers one model-facing tool: `split_solve`.
+// Host half of the cordis bundle. Registers one model-facing tool: `split_solve`.
+// The browser half (client.js) registers the plugin's configuration page.
+
+import { createRequire } from 'node:module';
+import path from 'node:path';
+
+// Schemastery is shipped with DSH itself, not with this bundle. It is loaded from
+// the running installation so the plugin exposes a real editable Config schema on
+// its Plugins page (ordinary config writes restart this plugin row).
+function loadSchemastery() {
+  const require = createRequire(import.meta.url);
+  const candidates = [];
+  if (process.env.DSH_INSTALL_DIR) {
+    candidates.push(path.join(process.env.DSH_INSTALL_DIR, '..', 'schemastery'));
+  }
+  candidates.push(
+    path.join(path.dirname(process.execPath), 'resources', 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'schemastery')
+  );
+  let lastError;
+  for (const candidate of candidates) {
+    try {
+      return require(candidate);
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError ?? new Error('split_solve: could not load @deepseek-ai/schemastery from the DSH installation.');
+}
+
+let z;
+try {
+  z = loadSchemastery();
+} catch {
+  z = undefined;
+}
 
 const DEFAULTS = {
   provider: 'spawn', // local in-process spawn backend (shipped with DSH)
@@ -28,13 +62,23 @@ const DEFAULTS = {
   // Child LLM route defaults. Tool arguments override these.
   modelSelection: true,
   allowedModels: undefined,
+  allowedEfforts: undefined,
   agentOptions: undefined,
   workerAgentOptions: undefined,
   reviewerAgentOptions: undefined,
   integratorAgentOptions: undefined,
   optimizerAgentOptions: undefined,
+  // Optional per-child token cap. Role values win over maxTokens; tool/task
+  // values win over config. maxTokens is also a hard ceiling for every child.
+  maxTokens: undefined,
+  workerMaxTokens: undefined,
+  reviewerMaxTokens: undefined,
+  integratorMaxTokens: undefined,
+  optimizerMaxTokens: undefined,
   // Run one optimizer child that rewrites task prompts before workers start.
   optimizePrompts: true,
+  // Optional gate: only run when the lead's active permission preset is listed.
+  allowedPermissionPresets: undefined,
 };
 
 function clampInt(value, fallback, min, max) {
@@ -116,14 +160,20 @@ function resolveRoute(value, label) {
     value.reasoningEffort !== undefined ? value.reasoningEffort : value.reasoning_effort,
     `config.${label}.reasoningEffort`
   );
+  const maxTokens = resolveMaxTokens(
+    value.maxTokens !== undefined ? value.maxTokens : value.max_tokens,
+    `config.${label}.maxTokens`
+  );
   if ((provider === undefined) !== (model === undefined)) {
     throw new Error(`split_solve: config.${label} must set provider and model together.`);
   }
   if (reasoningEffort !== undefined && (provider === undefined || model === undefined)) {
     throw new Error(`split_solve: config.${label}.reasoningEffort requires both provider and model.`);
   }
-  if (provider === undefined) return undefined;
-  return { provider, model, reasoningEffort };
+  if (provider === undefined) {
+    return maxTokens === undefined ? undefined : { maxTokens };
+  }
+  return { provider, model, reasoningEffort, maxTokens };
 }
 
 function resolveAllowedModels(value) {
@@ -151,6 +201,111 @@ function resolveAllowedModels(value) {
     throw new Error(`split_solve: config.allowedModels[${index}] must be a string or {provider, model} object.`);
   });
 }
+
+function resolveMaxTokens(value, label) {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value !== 'number' || !Number.isFinite(value) || !Number.isInteger(value) || value < 0) {
+    throw new Error(`split_solve: ${label} must be a non-negative integer (0 = no cap).`);
+  }
+  return value === 0 ? undefined : Math.min(value, 10_000_000);
+}
+
+function resolveAllowedEfforts(value) {
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value)) {
+    throw new Error('split_solve: config.allowedEfforts must be an array of reasoning-effort ids.');
+  }
+  const seen = new Set();
+  return value.map((entry, index) => {
+    if (typeof entry !== 'string' || !entry.trim()) {
+      throw new Error(`split_solve: config.allowedEfforts[${index}] must be a non-empty string.`);
+    }
+    const effort = entry.trim();
+    if (seen.has(effort)) {
+      throw new Error(`split_solve: config.allowedEfforts contains duplicate effort "${effort}".`);
+    }
+    seen.add(effort);
+    return effort;
+  });
+}
+
+function resolveAllowedPermissionPresets(value) {
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value)) {
+    throw new Error('split_solve: config.allowedPermissionPresets must be an array of permission preset names.');
+  }
+  return value.map((entry, index) => {
+    if (typeof entry !== 'string' || !entry.trim()) {
+      throw new Error(`split_solve: config.allowedPermissionPresets[${index}] must be a non-empty string.`);
+    }
+    return entry.trim();
+  });
+}
+
+export const Config = z
+  ? z
+      .object({
+        provider: z.string().default('spawn').description('Subagent provider that runs child conversations.'),
+        maxWorkers: z.natural().min(1).max(16).default(6).description('Maximum number of parallel worker children.'),
+        maxRounds: z.natural().max(5).default(2).description('Extra retry rounds after a failed review.'),
+        maxDepth: z.natural().max(8).default(1).description('Subagent recursion cap handed to every child.'),
+        timeoutMs: z.natural().min(1000).max(86_400_000).default(3_600_000).description('Overall split_solve timeout in milliseconds.'),
+        workerOutputLimit: z.natural().min(1000).max(400_000).default(40_000),
+        finalOutputLimit: z.natural().min(1000).max(1_000_000).default(120_000),
+        renderWorkerLimit: z.natural().min(100).max(8_000).default(900),
+        renderFinalLimit: z.natural().min(1000).max(120_000).default(12_000),
+        agentPreset: z.string().description('Default Agent preset ("mode") for every child.'),
+        workerAgentPreset: z.string().description('Default Agent preset for worker children.'),
+        reviewerAgentPreset: z.string().description('Default Agent preset for reviewer children.'),
+        integratorAgentPreset: z.string().description('Default Agent preset for the integration child.'),
+        optimizerAgentPreset: z.string().description('Default Agent preset for the prompt optimizer child.'),
+        allowedAgentPresets: z.array(z.string()).default(undefined).description('Allowed Agent presets; empty array disables explicit mode selection.'),
+        modelSelection: z.boolean().default(true).description('Allow callers to choose provider/model/reasoning effort for children.'),
+        allowedModels: z.array(z.string()).default(undefined).description('Allowed child routes as "provider/model" strings; empty means unrestricted.'),
+        allowedEfforts: z.array(z.string()).default(undefined).description('Allowed reasoning efforts; empty means unrestricted.'),
+        maxTokens: z.natural().max(10_000_000).description('Hard ceiling for every child output; also the default when no role/tool value is set.'),
+        workerMaxTokens: z.natural().max(10_000_000),
+        reviewerMaxTokens: z.natural().max(10_000_000),
+        integratorMaxTokens: z.natural().max(10_000_000),
+        optimizerMaxTokens: z.natural().max(10_000_000),
+        agentOptions: z.object({
+          provider: z.string(),
+          model: z.string(),
+          reasoningEffort: z.string(),
+          maxTokens: z.natural().max(10_000_000),
+        }),
+        workerAgentOptions: z.object({
+          provider: z.string(),
+          model: z.string(),
+          reasoningEffort: z.string(),
+          maxTokens: z.natural().max(10_000_000),
+        }),
+        reviewerAgentOptions: z.object({
+          provider: z.string(),
+          model: z.string(),
+          reasoningEffort: z.string(),
+          maxTokens: z.natural().max(10_000_000),
+        }),
+        integratorAgentOptions: z.object({
+          provider: z.string(),
+          model: z.string(),
+          reasoningEffort: z.string(),
+          maxTokens: z.natural().max(10_000_000),
+        }),
+        optimizerAgentOptions: z.object({
+          provider: z.string(),
+          model: z.string(),
+          reasoningEffort: z.string(),
+          maxTokens: z.natural().max(10_000_000),
+        }),
+        optimizePrompts: z.boolean().default(true).description('Run the prompt optimizer child by default.'),
+        allowedPermissionPresets: z
+          .array(z.string())
+          .default(undefined)
+          .description('Only run when the lead agent uses one of these permission presets; empty/unset means no gate.'),
+      })
+      .description('Split-solve: parallel sub-conversation solver with per-child modes, models and token caps.')
+  : undefined;
 
 function resolveConfig(config) {
   const raw = config && typeof config === 'object' ? config : {};
@@ -187,12 +342,19 @@ function resolveConfig(config) {
     allowedAgentPresets,
     modelSelection,
     allowedModels: resolveAllowedModels(raw.allowedModels),
+    allowedEfforts: resolveAllowedEfforts(raw.allowedEfforts),
     agentOptions: resolveRoute(raw.agentOptions, 'agentOptions'),
     workerAgentOptions: resolveRoute(raw.workerAgentOptions, 'workerAgentOptions'),
     reviewerAgentOptions: resolveRoute(raw.reviewerAgentOptions, 'reviewerAgentOptions'),
     integratorAgentOptions: resolveRoute(raw.integratorAgentOptions, 'integratorAgentOptions'),
     optimizerAgentOptions: resolveRoute(raw.optimizerAgentOptions, 'optimizerAgentOptions'),
+    maxTokens: resolveMaxTokens(raw.maxTokens, 'config.maxTokens'),
+    workerMaxTokens: resolveMaxTokens(raw.workerMaxTokens, 'config.workerMaxTokens'),
+    reviewerMaxTokens: resolveMaxTokens(raw.reviewerMaxTokens, 'config.reviewerMaxTokens'),
+    integratorMaxTokens: resolveMaxTokens(raw.integratorMaxTokens, 'config.integratorMaxTokens'),
+    optimizerMaxTokens: resolveMaxTokens(raw.optimizerMaxTokens, 'config.optimizerMaxTokens'),
     optimizePrompts,
+    allowedPermissionPresets: resolveAllowedPermissionPresets(raw.allowedPermissionPresets),
   };
 }
 
@@ -214,15 +376,27 @@ function mergeRoutes(base, override) {
 }
 
 function routeToAgentOptions(route) {
-  if (!route || !route.provider || !route.model) return undefined;
-  const options = { provider: route.provider, model: route.model };
-  if (route.reasoningEffort) options.reasoningEffort = route.reasoningEffort;
-  return options;
+  if (!route) return undefined;
+  const options = {};
+  if (route.provider && route.model) {
+    options.provider = route.provider;
+    options.model = route.model;
+    if (route.reasoningEffort) options.reasoningEffort = route.reasoningEffort;
+  }
+  if (route.maxTokens !== undefined) options.maxTokens = route.maxTokens;
+  return Object.keys(options).length ? options : undefined;
 }
 
 function routeLabel(route) {
   if (!route || !route.provider || !route.model) return undefined;
-  return `${route.provider}/${route.model}${route.reasoningEffort ? ` (${route.reasoningEffort})` : ''}`;
+  const suffix = [route.reasoningEffort, route.maxTokens !== undefined ? `max ${route.maxTokens} tok` : undefined].filter(Boolean).join(', ');
+  return `${route.provider}/${route.model}${suffix ? ` (${suffix})` : ''}`;
+}
+
+function capTokens(value, ceiling) {
+  if (value === undefined) return ceiling;
+  if (ceiling === undefined) return value;
+  return Math.min(value, ceiling);
 }
 
 function textOf(output) {
@@ -370,28 +544,76 @@ async function resolveModes(ctx, cfg, args, tasks) {
 }
 
 function resolveToolRoute(cfg, args) {
-  const hasSelection = args.provider !== undefined || args.model !== undefined || args.reasoning_effort !== undefined;
-  if (!hasSelection) return undefined;
-  if (!cfg.modelSelection) {
+  const hasRoute = args.provider !== undefined || args.model !== undefined || args.reasoning_effort !== undefined;
+  const hasTokens = args.max_tokens !== undefined;
+  if (!hasRoute && !hasTokens) return undefined;
+  if (hasRoute && !cfg.modelSelection) {
     throw new Error('split_solve: model selection is disabled for this plugin instance (config modelSelection=false).');
   }
   const provider = stringOrUndefined(args.provider, '`provider`');
   const model = stringOrUndefined(args.model, '`model`');
   const reasoningEffort = stringOrUndefined(args.reasoning_effort, '`reasoning_effort`');
-  if (!provider || !model) {
+  const maxTokens = resolveMaxTokens(args.max_tokens, '`max_tokens`');
+  if (hasRoute && (!provider || !model)) {
     throw new Error('split_solve: `provider` and `model` must be supplied together when selecting a child model.');
   }
-  return { provider, model, reasoningEffort };
+  return hasRoute ? { provider, model, reasoningEffort, maxTokens } : { maxTokens };
 }
 
 function assertAllowedRoute(cfg, route, label) {
-  if (!route || !route.provider || !route.model || !cfg.allowedModels) return;
+  if (!route) return;
+  if (route.reasoningEffort && cfg.allowedEfforts && !cfg.allowedEfforts.includes(route.reasoningEffort)) {
+    throw new Error(
+      `split_solve: ${label} reasoning effort "${route.reasoningEffort}" is not in config.allowedEfforts (${cfg.allowedEfforts.join(', ') || 'none'}).`
+    );
+  }
+  if (!route.provider || !route.model || !cfg.allowedModels) return;
   const ok = cfg.allowedModels.some((allowed) => allowed.provider === route.provider && allowed.model === route.model);
   if (!ok) {
     throw new Error(
       `split_solve: ${label} model route "${route.provider}/${route.model}" is not in config.allowedModels (${cfg.allowedModels
         .map((allowed) => `${allowed.provider}/${allowed.model}`)
         .join(', ')}).`
+    );
+  }
+}
+
+function resolveTaskRoute(cfg, task) {
+  const hasRoute = task.provider !== undefined || task.model !== undefined || task.reasoning_effort !== undefined;
+  const hasTokens = task.max_tokens !== undefined;
+  if (!hasRoute && !hasTokens) return undefined;
+  if (hasRoute && !cfg.modelSelection) {
+    throw new Error(`split_solve: task "${task.id}" selects a model, but model selection is disabled (config modelSelection=false).`);
+  }
+  const provider = stringOrUndefined(task.provider, `tasks[${task.id}].provider`);
+  const model = stringOrUndefined(task.model, `tasks[${task.id}].model`);
+  const reasoningEffort = stringOrUndefined(task.reasoning_effort, `tasks[${task.id}].reasoning_effort`);
+  const maxTokens = resolveMaxTokens(task.max_tokens, `tasks[${task.id}].max_tokens`);
+  if (hasRoute && (!provider || !model)) {
+    throw new Error(`split_solve: task "${task.id}" must set provider and model together.`);
+  }
+  return hasRoute ? { provider, model, reasoningEffort, maxTokens } : { maxTokens };
+}
+
+function assertPermissionGate(ctx, cfg, exec) {
+  if (!cfg.allowedPermissionPresets) return;
+  const service = ctx.get('permissionPresets');
+  if (!service || typeof service.current !== 'function') {
+    throw new Error(
+      'split_solve: config.allowedPermissionPresets is set, but the permissionPresets service is unavailable in this DSH composition.'
+    );
+  }
+  let current;
+  try {
+    current = service.current(exec.agent.session);
+  } catch (error) {
+    throw new Error(`split_solve: could not read the lead permission preset: ${error && error.message ? error.message : error}`);
+  }
+  if (!cfg.allowedPermissionPresets.includes(current)) {
+    throw new Error(
+      `split_solve: the lead permission preset "${current}" is not allowed by config.allowedPermissionPresets (${cfg.allowedPermissionPresets.join(
+        ', '
+      )}).`
     );
   }
 }
@@ -631,6 +853,9 @@ async function startChild(ctx, cfg, exec, controller, ns, opts) {
   if (opts.agentOptions && caps.agentOptions === false) {
     throw new Error(`split_solve: provider "${cfg.provider}" does not support per-child model options. Use the spawn provider or remove the model selection.`);
   }
+  if (opts.maxTokens !== undefined && caps.agentOptions === false) {
+    throw new Error(`split_solve: provider "${cfg.provider}" does not support per-child token limits. Use the spawn provider or remove max_tokens.`);
+  }
   const spec = {
     provider: cfg.provider,
     label: opts.label,
@@ -641,7 +866,9 @@ async function startChild(ctx, cfg, exec, controller, ns, opts) {
     signal: controller.signal,
   };
   if (opts.agentPreset) spec.agentPreset = opts.agentPreset;
-  if (opts.agentOptions) spec.agentOptions = opts.agentOptions;
+  const agentOptions = { ...(opts.agentOptions ?? {}) };
+  if (opts.maxTokens !== undefined) agentOptions.maxTokens = opts.maxTokens;
+  if (Object.keys(agentOptions).length) spec.agentOptions = agentOptions;
   if (opts.maxDepth !== undefined && caps.depthLimit !== false) spec.maxDepth = opts.maxDepth;
   if (opts.outputSchema && caps.outputSchema !== false) spec.outputSchema = opts.outputSchema;
   const activation = await ctx.subagents.startActivation(spec);
@@ -696,6 +923,7 @@ function buildDefinition(ctx, cfg, ns) {
       goal: { type: 'string' },
       modes: { type: 'object', additionalProperties: true },
       routes: { type: 'object', additionalProperties: true },
+      tokens: { type: 'object', additionalProperties: true },
       optimization: {
         type: 'object',
         additionalProperties: true,
@@ -720,6 +948,7 @@ function buildDefinition(ctx, cfg, ns) {
             summary: { type: 'string' },
             mode: { type: 'string' },
             model: { type: 'string' },
+            maxTokens: { type: 'integer' },
           },
         },
       },
@@ -793,6 +1022,22 @@ function buildDefinition(ctx, cfg, ns) {
                       'Optional Agent preset override for this task\'s worker. Use cordis (creator mode) for a task that must author a DSH plugin. Defaults to worker_mode/mode.'
                     ),
                   }),
+              ...(cfg.modelSelection
+                ? {
+                    provider: { type: 'string', description: 'Optional LLM provider override for this task\'s worker. Must be paired with `model`.' },
+                    model: { type: 'string', description: 'Optional LLM model override for this task\'s worker. Must be paired with `provider`.' },
+                    reasoning_effort: {
+                      type: 'string',
+                      description: 'Optional reasoning effort for this task\'s worker route; requires `provider` and `model`.',
+                    },
+                  }
+                : {}),
+              max_tokens: {
+                type: 'integer',
+                minimum: 1,
+                maximum: 10_000_000,
+                description: 'Optional output-token ceiling for this task\'s worker. Falls back to max_tokens / workerMaxTokens / maxTokens config.',
+              },
             },
           },
         },
@@ -829,6 +1074,12 @@ function buildDefinition(ctx, cfg, ns) {
               },
             }
           : {}),
+        max_tokens: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 10_000_000,
+          description: 'Output-token ceiling for every child conversation. Role config and per-task max_tokens take precedence; config maxTokens is the hard ceiling. Omit for no explicit cap.',
+        },
         optimize_prompts: {
           type: 'boolean',
           description: 'Run one extra optimizer child that rewrites task prompts for self-containment and clarity before workers start. Acceptance criteria are never changed. Defaults to config optimizePrompts (true).',
@@ -842,6 +1093,10 @@ function buildDefinition(ctx, cfg, ns) {
         const passed = workers.filter((w) => w.verdict === 'pass').length;
         const lines = [];
         lines.push(`split_solve ${value.status}: ${passed}/${workers.length} task(s) verified.`);
+        const tokenLine = value.tokens && typeof value.tokens === 'object'
+          ? Object.entries(value.tokens).map(([role, n]) => `${role} ${n}`).join(', ')
+          : '';
+        if (tokenLine) lines.push(`Token limits: ${tokenLine}.`);
         const optimization = value.optimization;
         if (optimization && optimization.status === 'applied') {
           const count = Array.isArray(optimization.tasks) ? optimization.tasks.length : 0;
@@ -854,7 +1109,8 @@ function buildDefinition(ctx, cfg, ns) {
           const attempts = typeof w.attempts === 'number' ? `, ${w.attempts} attempt(s)` : '';
           const mode = w.mode ? `, mode: ${w.mode}` : '';
           const model = w.model ? `, model: ${w.model}` : '';
-          lines.push(`- ${w.id}: ${w.verdict} (end: ${w.stopReason}${attempts}${mode}${model})${firstIssue ? ` — ${firstIssue}` : ''}`);
+          const tokens = w.maxTokens !== undefined ? `, max ${w.maxTokens} tok` : '';
+          lines.push(`- ${w.id}: ${w.verdict} (end: ${w.stopReason}${attempts}${mode}${model}${tokens})${firstIssue ? ` — ${firstIssue}` : ''}`);
         }
         lines.push('');
         lines.push('## Final deliverable');
@@ -899,6 +1155,7 @@ function buildDefinition(ctx, cfg, ns) {
 
       const provider = ctx.subagents.getProvider(cfg.provider);
       if (!provider) throw new Error(providerMissingMessage(cfg.provider));
+      assertPermissionGate(ctx, cfg, exec);
 
       const toolRoute = resolveToolRoute(cfg, args);
       const workerRoute = mergeRoutes(mergeRoutes(cfg.agentOptions, cfg.workerAgentOptions), toolRoute);
@@ -913,6 +1170,31 @@ function buildDefinition(ctx, cfg, ns) {
       assertAllowedRoute(cfg, integratorRoute, 'integrator');
       assertAllowedRoute(cfg, optimizerRoute, 'optimizer');
 
+      const taskRoutes = new Map();
+      for (const task of taskList) {
+        const route = resolveTaskRoute(cfg, task);
+        if (!route) continue;
+        const resolved = mergeRoutes(workerRoute, route);
+        assertAllowedRoute(cfg, resolved, `tasks[${task.id}]`);
+        taskRoutes.set(task.id, resolved);
+      }
+
+      const toolTokens = toolRoute && toolRoute.maxTokens;
+      const tokenFor = (role, task) => {
+        const roleDefault = {
+          worker: cfg.workerMaxTokens,
+          reviewer: cfg.reviewerMaxTokens,
+          integrator: cfg.integratorMaxTokens,
+          optimizer: cfg.optimizerMaxTokens,
+        }[role];
+        const taskTokens = task ? taskRoutes.get(task.id)?.maxTokens : undefined;
+        const value = firstDefined(taskTokens, toolTokens, roleDefault);
+        return capTokens(value, cfg.maxTokens);
+      };
+      const reviewerTokens = tokenFor('reviewer');
+      const integratorTokens = tokenFor('integrator');
+      const optimizerTokens = tokenFor('optimizer');
+
       const { modes, taskModes } = await resolveModes(ctx, cfg, args, taskList);
       const modesUsed = [...Object.values(modes), ...taskModes.values()].filter(Boolean);
       if (modesUsed.length) {
@@ -925,7 +1207,7 @@ function buildDefinition(ctx, cfg, ns) {
           throw new Error(`split_solve: provider "${cfg.provider}" does not support explicit child Agent presets; remove the mode arguments/config.`);
         }
       }
-      const routesUsed = [workerRoute, reviewerRoute, integratorRoute, optimizerRoute].filter(routeToAgentOptions);
+      const routesUsed = [workerRoute, reviewerRoute, integratorRoute, optimizerRoute, ...taskRoutes.values()].filter(routeToAgentOptions);
       if (routesUsed.length && provider.capabilities && provider.capabilities.agentOptions === false) {
         throw new Error(`split_solve: provider "${cfg.provider}" does not support per-child model options; remove the model selection/config.`);
       }
@@ -935,7 +1217,7 @@ function buildDefinition(ctx, cfg, ns) {
           const seen = new Set();
           for (const route of routesUsed) {
             const agentOptions = routeToAgentOptions(route);
-            if (!agentOptions) continue;
+            if (!agentOptions || !agentOptions.provider || !agentOptions.model) continue;
             const key = JSON.stringify(agentOptions);
             if (seen.has(key)) continue;
             seen.add(key);
@@ -977,6 +1259,7 @@ function buildDefinition(ctx, cfg, ns) {
               prompt: buildOptimizerPrompt(args, taskList),
               agentPreset: modes.optimizer,
               agentOptions: routeToAgentOptions(optimizerRoute),
+              maxTokens: optimizerTokens,
               maxDepth: reviewDepth,
               outputSchema: OPTIMIZED_PROMPTS_SCHEMA,
             });
@@ -1007,12 +1290,14 @@ function buildDefinition(ctx, cfg, ns) {
 
         const startWorker = (task, previousIssues) => {
           const workerMode = taskModes.get(task.id) ?? modes.worker;
+          const workerTaskRoute = taskRoutes.get(task.id) ?? workerRoute;
           return startChild(ctx, cfg, exec, controller, ns, {
             label: `split-worker ${task.id}`,
             nameBase: `worker-${slug(task.id)}`,
             prompt: buildWorkerPrompt(args, task, previousIssues),
             agentPreset: workerMode,
-            agentOptions: routeToAgentOptions(workerRoute),
+            agentOptions: routeToAgentOptions(workerTaskRoute),
+            maxTokens: tokenFor('worker', task),
             maxDepth: workerDepth,
           });
         };
@@ -1024,6 +1309,7 @@ function buildDefinition(ctx, cfg, ns) {
             prompt: buildReviewerPrompt(args, task, attempt.output, attempt.stopReason, attempt.diagnostic),
             agentPreset: modes.reviewer,
             agentOptions: routeToAgentOptions(reviewerRoute),
+            maxTokens: reviewerTokens,
             maxDepth: reviewDepth,
             outputSchema: REVIEW_OUTPUT_SCHEMA,
           });
@@ -1036,7 +1322,9 @@ function buildDefinition(ctx, cfg, ns) {
 
         const results = await runPool(effectiveTasks, cfg.maxWorkers, async (task) => {
           const workerMode = taskModes.get(task.id) ?? modes.worker;
-          const model = routeLabel(workerRoute);
+          const workerTaskRoute = taskRoutes.get(task.id) ?? workerRoute;
+          const model = routeLabel(workerTaskRoute);
+          const workerTokens = tokenFor('worker', task);
           let attempts = 0;
           try {
             let attempt = await startWorker(task, undefined);
@@ -1060,6 +1348,7 @@ function buildDefinition(ctx, cfg, ns) {
               output: truncate(attempt.output, cfg.workerOutputLimit),
               mode: workerMode,
               model,
+              maxTokens: workerTokens,
             };
           } catch (error) {
             if (controller.signal.aborted) throw abortError(controller.signal);
@@ -1076,6 +1365,7 @@ function buildDefinition(ctx, cfg, ns) {
               output: '',
               mode: workerMode,
               model,
+              maxTokens: workerTokens,
             };
           }
         });
@@ -1094,6 +1384,7 @@ function buildDefinition(ctx, cfg, ns) {
               prompt: buildIntegratorPrompt(args, results),
               agentPreset: modes.integrator,
               agentOptions: routeToAgentOptions(integratorRoute),
+              maxTokens: integratorTokens,
               maxDepth: reviewDepth,
             });
             final = child.output;
@@ -1121,6 +1412,15 @@ function buildDefinition(ctx, cfg, ns) {
           const label = routeLabel(route);
           if (label) routeSummary[role] = label;
         }
+        const tokenSummary = {};
+        for (const [role, value] of Object.entries({
+          worker: tokenFor('worker'),
+          reviewer: reviewerTokens,
+          integrator: integratorTokens,
+          optimizer: optimizerTokens,
+        })) {
+          if (value !== undefined) tokenSummary[role] = value;
+        }
         return JSON.parse(
           JSON.stringify(
             jsonSafe({
@@ -1128,6 +1428,7 @@ function buildDefinition(ctx, cfg, ns) {
               goal: args.goal,
               modes: modeSummary,
               routes: routeSummary,
+              tokens: tokenSummary,
               optimization,
               workers: results,
               final: truncate(final, cfg.finalOutputLimit),
@@ -1166,6 +1467,9 @@ MODES AND MODELS
 - PLUGIN CONSENT: split_solve never downloads or installs plugins. If a task needs a plugin or package downloaded/installed, STOP and ask the user for explicit permission first (use ask_user_question), then do the download/install yourself after approval (plugin_manager for DSH plugins). Do not ask a worker to install anything.
 - You can select the LLM route for children with \`provider\` + \`model\` (+ optional \`reasoning_effort\`); both provider and model are required together, and the route must be resolvable by DSH.
 - A prompt optimizer runs one extra child by default and rewrites each task prompt to be more self-contained and executable before workers start. It never changes acceptance criteria. Disable it with \`optimize_prompts: false\` when speed matters or the prompts are already precise.
+- TOKEN CAPS: pass \`max_tokens\` for all children or \`max_tokens\` on a task to cap that worker's output. Config \`maxTokens\` is a hard ceiling; role config can set lower defaults. Token-only routes are allowed, but a provider must support \`agentOptions\`; 0/unset means no extra cap.
+- CONFIG PAGE: defaults and allowlists (modes including plugin presets, models, reasoning efforts, global token cap, parent-permission gate) are editable on DSH Plugins → split-solve. Per-call parameters override defaults, but allowlists and the config hard ceiling win. Role-level defaults and role token caps still live in the plugin config.
+- Child tools/plugins are fixed by the selected Agent preset; permissions and sandbox inherit the lead. DSH does not support per-child permission broadening (child approval is always never). \`allowedPermissionPresets\` only gates which lead permission presets may call split_solve.
 
 PLUGIN-AUTHORING WORKFLOW (creator mode)
 - To build a plugin as one part of a larger job: create a task whose prompt fully specifies the plugin (name, purpose, files, API), give it concrete acceptance criteria (bundle installs, tool registers, behavior passes), and set that task's \`mode\` to \`cordis\`.
